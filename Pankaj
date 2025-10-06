@@ -1,0 +1,213 @@
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+import os, psycopg2, uuid, datetime
+
+app = FastAPI(title="GM Rewards API", version="1.0")
+
+# --- DB helper ---
+def db():
+    return psycopg2.connect(os.environ["DATABASE_URL"], sslmode="require")
+
+# --- Models ---
+class IssueRequest(BaseModel):
+    external_user_id: str
+    merchant_id: str
+    partner_txn_id: str
+    amount_minor: int
+    currency: str = "INR"
+    category: str | None = None
+    txn_ts: str
+
+class RedeemLockRequest(BaseModel):
+    external_user_id: str
+    merchant_id: str
+    partner_cart_id: str
+    bill_amount_minor: int
+    currency: str = "INR"
+    redemption_policy: dict = {"max_percent": 10}
+
+class ConfirmRequest(BaseModel):
+    lock_id: str
+    partner_txn_id: str
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+# --- simple rule config (edit later / move to DB) ---
+UNIT_VALUE_PAISE = 30             # 1 unit = ₹0.30
+ISSUE_BPS = 30                    # 0.30% issuance (bps)
+REDEEM_MAX_PERCENT = 10           # cap per bill
+EXPIRY_DAYS = 30
+
+def ensure_schema():
+    sql = """
+    CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        external_user_id TEXT UNIQUE NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS merchants (
+        id SERIAL PRIMARY KEY,
+        merchant_id TEXT UNIQUE NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS txns (
+        id SERIAL PRIMARY KEY,
+        partner_txn_id TEXT UNIQUE NOT NULL,
+        external_user_id TEXT NOT NULL,
+        merchant_id TEXT NOT NULL,
+        amount_minor BIGINT NOT NULL,
+        ts TIMESTAMP NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS issuances (
+        id SERIAL PRIMARY KEY,
+        txn_id INT NOT NULL,
+        units BIGINT NOT NULL,
+        unit_value_paise INT NOT NULL,
+        expiry_ts TIMESTAMP NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE'
+    );
+    CREATE TABLE IF NOT EXISTS locks (
+        id SERIAL PRIMARY KEY,
+        lock_id TEXT UNIQUE NOT NULL,
+        external_user_id TEXT NOT NULL,
+        merchant_id TEXT NOT NULL,
+        units_reserved BIGINT NOT NULL,
+        value_minor BIGINT NOT NULL,
+        bill_amount_minor BIGINT NOT NULL,
+        expires_ts TIMESTAMP NOT NULL,
+        status TEXT NOT NULL DEFAULT 'LOCKED'
+    );
+    CREATE TABLE IF NOT EXISTS redemptions (
+        id SERIAL PRIMARY KEY,
+        lock_id TEXT NOT NULL,
+        partner_txn_id TEXT UNIQUE NOT NULL,
+        units BIGINT NOT NULL,
+        value_minor BIGINT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'APPLIED'
+    );
+    """
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+        conn.commit()
+
+ensure_schema()
+
+def upsert_user_and_merchant(external_user_id, merchant_id):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO users(external_user_id) VALUES(%s) ON CONFLICT DO NOTHING", (external_user_id,))
+            cur.execute("INSERT INTO merchants(merchant_id) VALUES(%s) ON CONFLICT DO NOTHING", (merchant_id,))
+        conn.commit()
+
+def get_user_balance_units(external_user_id, now):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT COALESCE(SUM(units),0) - (
+                    SELECT COALESCE(SUM(units),0) FROM redemptions r 
+                    JOIN locks l ON l.lock_id = r.lock_id
+                    WHERE l.external_user_id=%s AND r.status='APPLIED'
+                )
+                FROM issuances i
+                JOIN txns t ON t.id = i.txn_id
+                WHERE t.external_user_id=%s AND i.status='ACTIVE' AND i.expiry_ts > %s
+            """, (external_user_id, external_user_id, now))
+            units = cur.fetchone()[0] or 0
+    return max(units, 0)
+
+@app.post("/issue")
+def issue(req: IssueRequest, Authorization: str = Header(default=None), **headers):
+    # idempotency omitted for brevity—Render keeps it simple for MVP
+    upsert_user_and_merchant(req.external_user_id, req.merchant_id)
+    units = (req.amount_minor * ISSUE_BPS) // 10000  # bps = per 10,000
+    expiry = (datetime.datetime.utcnow() + datetime.timedelta(days=EXPIRY_DAYS)).replace(microsecond=0)
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO txns(partner_txn_id, external_user_id, merchant_id, amount_minor, ts) VALUES(%s,%s,%s,%s,%s) RETURNING id",
+                        (req.partner_txn_id, req.external_user_id, req.merchant_id, req.amount_minor, datetime.datetime.fromisoformat(req.txn_ts.replace("Z",""))))
+            txn_id = cur.fetchone()[0]
+            cur.execute("INSERT INTO issuances(txn_id, units, unit_value_paise, expiry_ts) VALUES(%s,%s,%s,%s)",
+                        (txn_id, units, UNIT_VALUE_PAISE, expiry))
+        conn.commit()
+    balance = get_user_balance_units(req.external_user_id, datetime.datetime.utcnow())
+    return {
+        "status": "SUCCESS",
+        "issued_units": int(units),
+        "unit_value_paise": UNIT_VALUE_PAISE,
+        "issued_value_minor": int(units * UNIT_VALUE_PAISE),
+        "expiry_ts": expiry.isoformat() + "Z",
+        "user_balance_units": int(balance),
+        "rule_applied": {"issue_bps": ISSUE_BPS, "expiry_days": EXPIRY_DAYS}
+    }
+
+@app.post("/redeem/lock")
+def redeem_lock(req: RedeemLockRequest):
+    now = datetime.datetime.utcnow()
+    balance = get_user_balance_units(req.external_user_id, now)
+    max_value_minor = req.bill_amount_minor * (req.redemption_policy.get("max_percent", REDEEM_MAX_PERCENT)) // 100
+    # how many units can cover max_value_minor?
+    max_units_allowed = max_value_minor // UNIT_VALUE_PAISE
+    applied_units = int(min(balance, max_units_allowed))
+    applied_value_minor = int(applied_units * UNIT_VALUE_PAISE)
+    lock_id = "lock_" + uuid.uuid4().hex[:12]
+    expires = now + datetime.timedelta(minutes=5)
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO locks(lock_id, external_user_id, merchant_id, units_reserved, value_minor, bill_amount_minor, expires_ts)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                        (lock_id, req.external_user_id, req.merchant_id, applied_units, applied_value_minor, req.bill_amount_minor, expires))
+        conn.commit()
+    return {
+        "status": "LOCKED",
+        "lock_id": lock_id,
+        "eligible_units": int(balance),
+        "max_units_allowed": int(max_units_allowed),
+        "applied_units": applied_units,
+        "applied_value_minor": applied_value_minor,
+        "payable_amount_minor": int(req.bill_amount_minor - applied_value_minor),
+        "lock_expires_ts": expires.replace(microsecond=0).isoformat() + "Z"
+    }
+
+@app.post("/redeem/confirm")
+def redeem_confirm(req: ConfirmRequest):
+    with db() as conn:
+        with conn.cursor() as cur:
+            # fetch lock
+            cur.execute("SELECT units_reserved, value_minor, external_user_id FROM locks WHERE lock_id=%s AND status='LOCKED'", (req.lock_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=409, detail="Lock not found or already applied")
+            units_reserved, value_minor, external_user_id = row
+            # mark lock applied
+            cur.execute("UPDATE locks SET status='APPLIED' WHERE lock_id=%s", (req.lock_id,))
+            # insert redemption
+            cur.execute("""INSERT INTO redemptions(lock_id, partner_txn_id, units, value_minor, status)
+                           VALUES(%s,%s,%s,%s,'APPLIED')""",
+                        (req.lock_id, req.partner_txn_id, units_reserved, value_minor))
+        conn.commit()
+    return {
+        "status": "APPLIED",
+        "consumed_units": int(units_reserved),
+        "value_minor": int(value_minor)
+    }
+
+@app.get("/balance/{external_user_id}")
+def balance(external_user_id: str):
+    now = datetime.datetime.utcnow()
+    units = get_user_balance_units(external_user_id, now)
+    # Simple bucket: units expiring within next 30 days
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT COALESCE(SUM(i.units),0)
+                           FROM issuances i JOIN txns t ON t.id=i.txn_id
+                           WHERE t.external_user_id=%s AND i.status='ACTIVE' AND i.expiry_ts BETWEEN %s AND %s""",
+                        (external_user_id, now, now + datetime.timedelta(days=30)))
+            expiring = cur.fetchone()[0] or 0
+    return {
+        "user": external_user_id,
+        "spendable_units": int(units),
+        "unit_value_paise": UNIT_VALUE_PAISE,
+        "spendable_value_minor": int(units * UNIT_VALUE_PAISE),
+        "expiring_30d_units": int(expiring)
+    }
